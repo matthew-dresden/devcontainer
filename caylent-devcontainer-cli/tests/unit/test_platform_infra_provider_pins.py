@@ -181,15 +181,6 @@ class TestRootPinViolations:
         with pytest.raises(guard.TableError, match="unterminated generate block"):
             run_check(tree)
 
-    def test_unterminated_provider_entry_is_an_error(self, tree):
-        root_hcl(tree).write_text(
-            'generate "pin" {\n  path = "pin_override.tf"\n  contents = <<EOF\n'
-            'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\nEOF\n}\n',
-            encoding="utf-8",
-        )
-        with pytest.raises(guard.TableError, match="unterminated"):
-            run_check(tree)
-
     def test_second_root_provider_with_loose_constraint_fails_even_when_first_is_exact(self, tree):
         extra = '    random = {\n      source  = "hashicorp/random"\n      version = ">= 3.0"\n    }\n'
         root_hcl(tree).write_text(root_hcl_text(extra=extra), encoding="utf-8")
@@ -494,6 +485,50 @@ class TestRefresh:
     def test_timeout_must_be_a_positive_number(self, seconds):
         with pytest.raises(SystemExit):
             guard.build_parser().parse_args(["--timeout-seconds", seconds])
+
+    def test_refresh_ignores_lock_files_outside_platform_infra(self, tree):
+        stray = tree / "elsewhere"
+        stray.mkdir()
+        (stray / guard.LOCK_NAME).write_text(
+            'provider "registry.terraform.io/hashicorp/random" {\n  version = "3.0.0"\n}\n', encoding="utf-8"
+        )
+        requested = []
+        registry = {
+            "included": [
+                {"type": "provider-versions", "attributes": {"version": PIN, "published-at": "2026-12-03T20:04:31Z"}}
+            ]
+        }
+
+        def fetcher(url):
+            requested.append(url)
+            return json.dumps(registry).encode() if "registry.terraform.io" in url else b"a" * 64 + b"  f.zip\n"
+
+        table_path = tree / INFRA / TABLE_NAME
+        guard.refresh_table(tree, table_path, fetcher)
+        assert all("random" not in url for url in requested)
+        assert list(json.loads(table_path.read_text(encoding="utf-8"))["providers"]) == [ADDRESS]
+
+    def test_refresh_without_platform_infra_fails_loudly(self, tmp_path):
+        table = tmp_path / "t.json"
+        table.write_text(json.dumps(TABLE), encoding="utf-8")
+        with pytest.raises(guard.TableError, match="does not exist"):
+            guard.refresh_table(tmp_path, table, lambda url: b"")
+
+    def test_commented_out_generate_block_is_not_a_pin(self, tree):
+        commented = "# " + root_hcl_text(f"= {LATE_PIN}").replace("\n", "\n# ")
+        root_hcl(tree).write_text(commented + "\n" + root_hcl_text(), encoding="utf-8")
+        assert run_check(tree) == []
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'required_providers {\n  aws = {\n    source = "hashicorp/aws"\n',
+            'required_providers {\n  aws = "unterminated\n}\n',
+        ],
+    )
+    def test_parse_required_providers_rejects_unterminated_input(self, text):
+        with pytest.raises(guard.TableError, match="unterminated"):
+            guard.parse_required_providers(text)
 
     def test_third_party_sums_come_from_the_github_release(self):
         assert guard.sha256sums_url("integrations/github", "6.0.0") == (

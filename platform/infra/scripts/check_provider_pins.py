@@ -157,21 +157,17 @@ def parse_required_providers(tf_text: str) -> dict[str, dict[str, str | None]]:
         start = header.end() - 1
         end = _matching_brace(text, start)
         if end == -1:
-            continue
+            raise TableError("unterminated required_providers block")
         body = text[start + 1 : end]
         pos = 0
         while (entry := ENTRY_START.search(body, pos)) is not None:
             name, opener = entry.group(1), entry.group(2)
             if opener == '"':
                 close = body.find('"', entry.end())
-                if close == -1:
-                    raise TableError(f"unterminated string for provider {name!r} in required_providers")
                 providers[name] = {"source": None, "version": body[entry.end() : close]}
                 pos = close + 1
                 continue
             close = _matching_brace(body, entry.end() - 1)
-            if close == -1:
-                raise TableError(f"unterminated block for provider {name!r} in required_providers")
             attrs = dict(ATTRIBUTE.findall(body[entry.end() : close]))
             providers[name] = {"source": attrs.get("source"), "version": attrs.get("version")}
             pos = close + 1
