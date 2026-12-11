@@ -58,7 +58,7 @@ platform/
     scripts/
       check_provider_pins.py              # Provider pin guard (offline; --refresh rebuilds the table)
     terragrunt/
-      root.hcl                            # Remote state (S3), provider config and exact provider pins
+      root.hcl                            # Remote state (S3), provider config, exact provider pin (override file)
       terragrunt.hcl                      # Sentinel file (stops parent search)
       us-east-1/
         ecr-public-repository/
@@ -73,7 +73,7 @@ platform/
 
 Providers are pinned to versions published before 2026-12-05 until the owner lifts the pin (decision of 2026-12-11 after HashiCorp advisory HCSEC-2026-64).
 
-- `terragrunt/root.hcl` generates `provider.tf` for every unit and declares each provider with an exact `version = "= X.Y.Z"` (currently `hashicorp/aws` `= 6.75.0`, published 2026-12-03).
+- `terragrunt/root.hcl` generates `provider.tf` (provider configuration) and `provider_pin_override.tf` for every unit. The override file declares each provider with an exact `version = "= X.Y.Z"` (currently `hashicorp/aws` `= 6.75.0`, published 2026-12-03). It is an override file because Terraform allows one `required_providers` block per module and each module declares its own range; the override replaces the module entry's version instead of duplicating the block.
 - Each Terragrunt unit (`terragrunt/us-east-1/*`) commits a `.terraform.lock.hcl` with `h1:` and `zh:` hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64. Terragrunt copies it into its working directory on `init`.
 - Modules under `terraform-modules/` keep their lower bound and add an upper bound equal to the root pin (`>= 5.0, <= 6.75.0` for `ecr-public-repository`; `github-actions-ecr-push` had no lower bound, so it has only `<= 6.75.0`), so the modules do not admit a newer provider than the root pins.
 - `provider-checksums.json` records the registry publish time and the official `SHA256SUMS` entries of every pinned version. The guard `scripts/check_provider_pins.py` checks the tree offline against it and runs in the CLI unit tests (`make unit-test` in `caylent-devcontainer-cli`, test `tests/unit/test_platform_infra_provider_pins.py`).

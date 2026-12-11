@@ -7,8 +7,11 @@ cutoff recorded in the checksum table, until the owner lifts the pin.
 
 Layout this guard understands:
 
-* ``terragrunt/root.hcl`` generates ``provider.tf`` for every unit and declares
-  the exact provider pins in a ``required_providers`` block (``version = "= X.Y.Z"``).
+* ``terragrunt/root.hcl`` declares the exact provider pins (``version = "= X.Y.Z"``) in a
+  ``generate`` block whose path ends in ``_override.tf``. Terraform allows one
+  ``required_providers`` block per module and each module declares its own range, so the
+  pin must be an override file (it replaces the module entry's version); a
+  ``required_providers`` block in any other generated file would be rejected as a duplicate.
 * Each Terragrunt unit (a ``terragrunt.hcl`` with ``terraform { source = ... }``)
   is a root: it carries a ``.terraform.lock.hcl`` that Terragrunt copies into its
   working directory on ``init``.
@@ -19,8 +22,9 @@ The check runs offline against ``platform/infra/provider-checksums.json``, a
 committed table of the official ``SHA256SUMS`` entries (and registry publish
 times) of every pinned provider version. It reports a violation when:
 
-* a ``required_providers`` entry in a ``root.hcl`` is not an exact ``= X.Y.Z`` pin,
-  or a root.hcl that generates a provider pins none;
+* a ``required_providers`` entry in a ``root.hcl`` override block is not an exact
+  ``= X.Y.Z`` pin, a root.hcl pins none, or a generate block outside ``*_override.tf``
+  declares ``required_providers``;
 * a module provider constraint has no ``<= X.Y.Z`` upper bound, the bound exceeds
   the highest root pin, a module declares no provider constraint, or a module
   provider has no root pin;
@@ -72,6 +76,9 @@ LOCK_VERSION = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
 LOCK_HASH = re.compile(r'"((?:h1|zh):[^"]+)"')
 ENTRY_START = re.compile(r"([A-Za-z_][\w-]*)\s*=\s*([{\"])")
 ATTRIBUTE = re.compile(r'(source|version)\s*=\s*"([^"]*)"')
+OVERRIDE_SUFFIX = "_override.tf"
+GENERATE_HEADER = re.compile(r'\bgenerate\s+"[^"]+"\s*\{')
+PATH_ATTRIBUTE = re.compile(r'\bpath\s*=\s*"([^"]*)"')
 ADDRESS_FORMAT = re.compile(r"[a-z0-9-]+/[a-z0-9-]+")
 VERSION_FORMAT = re.compile(r"\d+\.\d+\.\d+")
 UNIT_SOURCE = re.compile(r"terraform\s*\{[^}]*?\bsource\s*=", re.DOTALL)
@@ -157,10 +164,14 @@ def parse_required_providers(tf_text: str) -> dict[str, dict[str, str | None]]:
             name, opener = entry.group(1), entry.group(2)
             if opener == '"':
                 close = body.find('"', entry.end())
+                if close == -1:
+                    raise TableError(f"unterminated string for provider {name!r} in required_providers")
                 providers[name] = {"source": None, "version": body[entry.end() : close]}
                 pos = close + 1
                 continue
             close = _matching_brace(body, entry.end() - 1)
+            if close == -1:
+                raise TableError(f"unterminated block for provider {name!r} in required_providers")
             attrs = dict(ATTRIBUTE.findall(body[entry.end() : close]))
             providers[name] = {"source": attrs.get("source"), "version": attrs.get("version")}
             pos = close + 1
@@ -219,13 +230,39 @@ def _is_terragrunt_unit(directory: Path) -> bool:
     return hcl.is_file() and UNIT_SOURCE.search(_strip_comments(hcl.read_text(encoding="utf-8"))) is not None
 
 
+def _generate_blocks(text: str) -> list[tuple[str, str]]:
+    """``(path, body)`` of every ``generate "name" { ... }`` block in HCL ``text``."""
+    cleaned = _strip_comments(text)
+    blocks: list[tuple[str, str]] = []
+    for header in GENERATE_HEADER.finditer(cleaned):
+        end = _matching_brace(cleaned, header.end() - 1)
+        if end == -1:
+            raise TableError("unterminated generate block")
+        body = cleaned[header.end() : end]
+        path = PATH_ATTRIBUTE.search(body)
+        blocks.append((path.group(1) if path else "", body))
+    return blocks
+
+
 def _root_pins(root_hcl: Path, label: str) -> tuple[list[str], dict[str, str]]:
-    """Violations and ``{address: exact version}`` pins declared by a ``root.hcl``."""
+    """Violations and ``{address: exact version}`` pins declared by a ``root.hcl`` override block."""
     violations: list[str] = []
     pins: dict[str, str] = {}
-    declared = parse_required_providers(root_hcl.read_text(encoding="utf-8"))
+    declared: dict[str, dict[str, str | None]] = {}
+    for path, body in _generate_blocks(root_hcl.read_text(encoding="utf-8")):
+        providers = parse_required_providers(body)
+        if not providers:
+            continue
+        if path.endswith(OVERRIDE_SUFFIX):
+            declared.update(providers)
+        else:
+            violations.append(
+                f"{label}: generate block for {path!r} declares required_providers; "
+                f"generate the pin into a *{OVERRIDE_SUFFIX} file so it replaces the module entries "
+                "instead of duplicating them"
+            )
     if not declared:
-        violations.append(f"{label}: declares no required_providers pin for the providers it generates")
+        violations.append(f"{label}: no generate block for a *{OVERRIDE_SUFFIX} file pins the providers")
     for name, attrs in declared.items():
         address = provider_address(name, attrs["source"])
         constraint = attrs["version"]
@@ -422,7 +459,9 @@ def refresh_table(root: Path, table_path: Path, fetcher: Fetcher = fetch) -> Non
     """Rebuild the table for every provider version the lock files record (online)."""
     cutoff, _ = load_table(table_path)
     wanted: set[tuple[str, str]] = set()
-    for directory in _walk(root):
+    if not (root / INFRA_DIR).is_dir():
+        raise TableError(f"{root / INFRA_DIR} does not exist; run from the repository root or pass --root")
+    for directory in _walk(root / INFRA_DIR):
         lock_path = directory / LOCK_NAME
         if lock_path.is_file():
             wanted.update(

@@ -71,12 +71,15 @@ TABLE_NAME = "provider-checksums.json"
 INFRA = Path("platform") / "infra"
 
 
-def root_hcl_text(version=f"= {PIN}", extra=""):
-    return (
-        'generate "provider" {\n  path = "provider.tf"\n  contents = <<EOF\n'
+def root_hcl_text(version=f"= {PIN}", extra="", pin_path="provider_pin_override.tf"):
+    pin = (
         "terraform {\n  required_providers {\n    aws = {\n"
         f'      source  = "hashicorp/aws"\n      version = "{version}"\n    }}\n{extra}  }}\n}}\n'
-        'provider "aws" {\n  region = "us-east-1"\n}\nEOF\n}\n'
+    )
+    return (
+        'generate "provider" {\n  path = "provider.tf"\n  contents = <<EOF\n'
+        'provider "aws" {\n  region = "us-east-1"\n}\nEOF\n}\n\n'
+        f'generate "provider_pin" {{\n  path = "{pin_path}"\n  contents = <<EOF\n{pin}EOF\n}}\n'
     )
 
 
@@ -158,19 +161,51 @@ class TestRootPinViolations:
 
     def test_root_hcl_without_required_providers_fails(self, tree):
         root_hcl(tree).write_text('provider "aws" {\n  region = "us-east-1"\n}\n', encoding="utf-8")
-        assert any("declares no required_providers pin" in v for v in run_check(tree))
+        assert any("no generate block for a *_override.tf file pins the providers" in v for v in run_check(tree))
 
     def test_root_provider_without_version_fails(self, tree):
+        pin = 'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\n    }\n  }\n}\n'
         root_hcl(tree).write_text(
-            'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\n    }\n  }\n}\n',
-            encoding="utf-8",
+            f'generate "pin" {{\n  path = "pin_override.tf"\n  contents = <<EOF\n{pin}EOF\n}}\n', encoding="utf-8"
         )
         assert any("constraint None is not an exact" in v for v in run_check(tree))
+
+    def test_pin_generated_into_a_non_override_file_fails_because_terraform_rejects_duplicates(self, tree):
+        root_hcl(tree).write_text(root_hcl_text(pin_path="provider.tf"), encoding="utf-8")
+        violations = run_check(tree)
+        assert any("generate block for 'provider.tf' declares required_providers" in v for v in violations)
+        assert any("no generate block for a *_override.tf file pins the providers" in v for v in violations)
+
+    def test_unterminated_generate_block_is_an_error(self, tree):
+        root_hcl(tree).write_text('generate "pin" {\n  path = "pin_override.tf"\n', encoding="utf-8")
+        with pytest.raises(guard.TableError, match="unterminated generate block"):
+            run_check(tree)
+
+    def test_unterminated_provider_entry_is_an_error(self, tree):
+        root_hcl(tree).write_text(
+            'generate "pin" {\n  path = "pin_override.tf"\n  contents = <<EOF\n'
+            'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\nEOF\n}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(guard.TableError, match="unterminated"):
+            run_check(tree)
 
     def test_second_root_provider_with_loose_constraint_fails_even_when_first_is_exact(self, tree):
         extra = '    random = {\n      source  = "hashicorp/random"\n      version = ">= 3.0"\n    }\n'
         root_hcl(tree).write_text(root_hcl_text(extra=extra), encoding="utf-8")
         assert any("hashicorp/random" in v and "not an exact" in v for v in run_check(tree))
+
+    def test_unit_whose_only_root_hcl_is_outside_platform_infra_has_no_root(self, tree):
+        root_hcl(tree).rename(tree / "root.hcl")
+        assert any("has no root.hcl above it" in v for v in run_check(tree))
+
+    def test_terraform_block_without_source_is_not_a_unit(self, tree):
+        sentinel = tree / INFRA / "terragrunt" / "us-east-1" / "extra"
+        sentinel.mkdir()
+        (sentinel / "terragrunt.hcl").write_text(
+            'terraform {\n  extra_arguments "x" {\n    commands = ["init"]\n  }\n}\n', encoding="utf-8"
+        )
+        assert run_check(tree) == []
 
     def test_unit_without_any_root_hcl_fails(self, tree):
         root_hcl(tree).unlink()
