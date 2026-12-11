@@ -75,7 +75,7 @@ Providers are pinned to versions published before 2026-12-05 until the owner lif
 
 - `terragrunt/root.hcl` generates `provider.tf` for every unit and declares each provider with an exact `version = "= X.Y.Z"` (currently `hashicorp/aws` `= 6.75.0`, published 2026-12-03).
 - Each Terragrunt unit (`terragrunt/us-east-1/*`) commits a `.terraform.lock.hcl` with `h1:` and `zh:` hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64. Terragrunt copies it into its working directory on `init`.
-- Modules under `terraform-modules/` keep a range whose upper bound is the root pin (`>= 5.0, <= 6.75.0`), so the modules do not admit a newer provider than the root pins.
+- Modules under `terraform-modules/` keep their lower bound and add an upper bound equal to the root pin (`>= 5.0, <= 6.75.0` for `ecr-public-repository`; `github-actions-ecr-push` had no lower bound, so it has only `<= 6.75.0`), so the modules do not admit a newer provider than the root pins.
 - `provider-checksums.json` records the registry publish time and the official `SHA256SUMS` entries of every pinned version. The guard `scripts/check_provider_pins.py` checks the tree offline against it and runs in the CLI unit tests (`make unit-test` in `caylent-devcontainer-cli`, test `tests/unit/test_platform_infra_provider_pins.py`).
 - To change a pin: edit the version in `root.hcl` and the upper bound in the modules, regenerate the lock files without cloud credentials and without running a provider (`terraform providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64 -platform=darwin_amd64` in a scratch copy of the generated unit directory, then copy `.terraform.lock.hcl` back), then run `python3 platform/infra/scripts/check_provider_pins.py --refresh` (online) from the repository root to rebuild the table and `python3 platform/infra/scripts/check_provider_pins.py` (offline) to check it.
 - To lift the pin, the owner changes the `cutoff` in `provider-checksums.json` (or retires the guard and its test), then moves the pins and locks to the wanted versions as above.
@@ -84,7 +84,7 @@ Providers are pinned to versions published before 2026-12-05 until the owner lif
 
 ### Tools
 
-Install via `asdf` (versions pinned in `.tool-versions` at repo root):
+Install these versions (documented here; the `.tool-versions` file at the repo root does not pin them):
 
 - **terraform** 1.14.5
 - **terragrunt** 0.99.2
@@ -283,7 +283,11 @@ To add a new Terraform module (for example, an IAM role):
    }
    ```
 
-4. Run `make plan MODULE=new-module-name` to validate.
+4. Give the module a `required_providers` block whose version constraint has an upper bound equal to the root pin in `terragrunt/root.hcl` (`<= 6.75.0` today), and commit a `.terraform.lock.hcl` in the new unit directory (copy an existing unit's lock when it uses the same providers; otherwise generate it as described in "Terraform Provider Pin").
+
+5. Run `python3 platform/infra/scripts/check_provider_pins.py` from the repository root; the same check runs in the CLI unit tests.
+
+6. Run `make plan MODULE=new-module-name` to validate.
 
 ### Disaster Recovery
 

@@ -23,6 +23,7 @@ _spec.loader.exec_module(guard)
 CUTOFF = "2026-12-05T00:00:00Z"
 PIN = "6.75.0"
 LATE_PIN = "6.76.0"
+NEXT_PIN = "6.75.1"
 ADDRESS = "hashicorp/aws"
 PLATFORMS = ["linux_amd64", "linux_arm64", "darwin_arm64", "darwin_amd64"]
 MANIFEST_SUM = "a" * 64
@@ -31,6 +32,10 @@ MANIFEST_SUM = "a" * 64
 PLATFORM_ZIPS = {
     f"terraform-provider-aws_{PIN}_{platform}.zip": f"{index:064x}"
     for index, platform in enumerate(PLATFORMS + ["windows_amd64"], start=1)
+}
+NEXT_ZIPS = {
+    f"terraform-provider-aws_{NEXT_PIN}_{platform}.zip": f"{index:064x}"
+    for index, platform in enumerate(PLATFORMS, start=201)
 }
 LATE_ZIPS = {
     f"terraform-provider-aws_{LATE_PIN}_{platform}.zip": f"{index:064x}"
@@ -47,6 +52,11 @@ TABLE = {
                 "published_at": "2026-12-03T20:04:31Z",
                 "sha256sums_url": "https://example.test/sums",
                 "sha256sums": PLATFORM_ZIPS,
+            },
+            NEXT_PIN: {
+                "published_at": "2026-12-04T10:00:00Z",
+                "sha256sums_url": "https://example.test/sums",
+                "sha256sums": NEXT_ZIPS,
             },
             LATE_PIN: {
                 "published_at": "2026-12-06T10:00:00Z",
@@ -254,6 +264,48 @@ class TestLockViolations:
         assert run_check(tree) == []
 
 
+class TestMultipleRoots:
+    """Two root.hcl files with different pins: a module bound may reach the highest pin, a unit follows its own root."""
+
+    def add_second_root(self, tree, version=NEXT_PIN):
+        second = tree / INFRA / "other"
+        (second / "us-east-1" / "unit").mkdir(parents=True)
+        (second / "root.hcl").write_text(root_hcl_text(f"= {version}"), encoding="utf-8")
+        unit = second / "us-east-1" / "unit"
+        (unit / "terragrunt.hcl").write_text('terraform {\n  source = "x"\n}\n', encoding="utf-8")
+        late_zh = [f"zh:{digest}" for digest in NEXT_ZIPS.values()]
+        (unit / guard.LOCK_NAME).write_text(lock_text(version, H1 + late_zh), encoding="utf-8")
+
+    def test_module_bound_may_equal_the_highest_root_pin(self, tree):
+        self.add_second_root(tree)
+        module_main(tree).write_text(module_text(f">= 5.0, <= {NEXT_PIN}"), encoding="utf-8")
+        assert run_check(tree) == []
+
+    def test_module_bound_above_the_highest_root_pin_fails(self, tree):
+        self.add_second_root(tree)
+        module_main(tree).write_text(module_text(">= 5.0, <= 6.76.0"), encoding="utf-8")
+        assert any("upper bound 6.76.0 exceeds the root pin 6.75.1" in v for v in run_check(tree))
+
+    def test_each_unit_lock_is_compared_with_its_own_root_pin(self, tree):
+        self.add_second_root(tree)
+        (unit_dir(tree) / guard.LOCK_NAME).write_text(
+            lock_text(NEXT_PIN, H1 + [f"zh:{d}" for d in NEXT_ZIPS.values()]), encoding="utf-8"
+        )
+        assert any(f"lock hashicorp/aws {NEXT_PIN} differs from the exact pin {PIN}" in v for v in run_check(tree))
+
+
+class TestCheckEdges:
+    def test_missing_infra_directory_is_an_error(self, tmp_path):
+        table = tmp_path / "t.json"
+        table.write_text(json.dumps(TABLE), encoding="utf-8")
+        with pytest.raises(guard.TableError, match="does not exist"):
+            guard.check(tmp_path, table)
+
+    def test_symlinked_directories_are_not_followed(self, tree):
+        (unit_dir(tree) / "loop").symlink_to(tree, target_is_directory=True)
+        assert run_check(tree) == []
+
+
 class TestTable:
     def test_missing_table_raises(self, tmp_path):
         with pytest.raises(guard.TableError, match="cannot read checksum table"):
@@ -336,6 +388,77 @@ class TestRefresh:
             sums_url,
         ]
         assert run_check(tree) == []
+
+    def test_refresh_without_any_lock_file_fails_loudly(self, tree):
+        (unit_dir(tree) / guard.LOCK_NAME).unlink()
+        table_path = tree / INFRA / TABLE_NAME
+        with pytest.raises(guard.TableError, match="nothing to refresh"):
+            guard.refresh_table(tree, table_path, lambda url: b"")
+
+    def test_refresh_fails_when_the_registry_does_not_list_the_locked_version(self, tree):
+        registry = {
+            "included": [{"type": "provider-versions", "attributes": {"version": "1.0.0", "published-at": "x"}}]
+        }
+        with pytest.raises(guard.TableError, match=r"registry does not list hashicorp/aws 6\.75\.0"):
+            guard.refresh_table(tree, tree / INFRA / TABLE_NAME, lambda url: json.dumps(registry).encode())
+
+    def test_refresh_fails_when_the_registry_reply_is_not_json(self, tree):
+        with pytest.raises(guard.TableError, match="not a provider-versions document"):
+            guard.refresh_table(tree, tree / INFRA / TABLE_NAME, lambda url: b"<html>error</html>")
+
+    def test_refresh_fails_when_the_official_sums_file_is_empty(self, tree):
+        registry = {"included": [{"type": "provider-versions", "attributes": {"version": PIN, "published-at": "x"}}]}
+
+        def fetcher(url):
+            return json.dumps(registry).encode() if "registry.terraform.io" in url else b"\n"
+
+        with pytest.raises(guard.TableError, match="lists no files"):
+            guard.refresh_table(tree, tree / INFRA / TABLE_NAME, fetcher)
+
+    def test_refresh_fails_when_the_official_sums_file_is_not_utf8(self, tree):
+        registry = {"included": [{"type": "provider-versions", "attributes": {"version": PIN, "published-at": "x"}}]}
+
+        def fetcher(url):
+            return json.dumps(registry).encode() if "registry.terraform.io" in url else b"\xff\xfe"
+
+        with pytest.raises(guard.TableError, match="is not UTF-8 text"):
+            guard.refresh_table(tree, tree / INFRA / TABLE_NAME, fetcher)
+
+    def test_refresh_rejects_a_lock_entry_that_is_not_a_registry_address(self, tree):
+        (unit_dir(tree) / guard.LOCK_NAME).write_text(
+            'provider "example" {\n  version = "1.0.0"\n}\n', encoding="utf-8"
+        )
+        with pytest.raises(guard.TableError, match="is not a registry address"):
+            guard.refresh_table(tree, tree / INFRA / TABLE_NAME, lambda url: b"")
+
+    def test_main_reports_a_refresh_fetch_failure_as_an_error(self, tree, capsys, monkeypatch):
+        def failing_fetch(url, timeout_seconds):
+            raise OSError(f"fetching {url} failed: offline")
+
+        monkeypatch.setattr(guard, "fetch", failing_fetch)
+        assert guard.main(["--root", str(tree), "--refresh"]) == 1
+        assert "ERROR: fetching https://registry.terraform.io/v2/providers/hashicorp/aws" in capsys.readouterr().err
+
+    def test_main_refresh_succeeds_and_passes_the_timeout_through(self, tree, monkeypatch):
+        registry = {
+            "included": [
+                {"type": "provider-versions", "attributes": {"version": PIN, "published-at": "2026-12-03T20:04:31Z"}}
+            ]
+        }
+        timeouts = []
+
+        def fake_fetch(url, timeout_seconds):
+            timeouts.append(timeout_seconds)
+            return json.dumps(registry).encode() if "registry.terraform.io" in url else b"a" * 64 + b"  f.zip\n"
+
+        monkeypatch.setattr(guard, "fetch", fake_fetch)
+        assert guard.main(["--root", str(tree), "--refresh", "--timeout-seconds", "7"]) == 0
+        assert set(timeouts) == {7}
+
+    @pytest.mark.parametrize("seconds", ["0", "-3", "abc"])
+    def test_timeout_must_be_a_positive_number(self, seconds):
+        with pytest.raises(SystemExit):
+            guard.build_parser().parse_args(["--timeout-seconds", seconds])
 
     def test_third_party_sums_come_from_the_github_release(self):
         assert guard.sha256sums_url("integrations/github", "6.0.0") == (

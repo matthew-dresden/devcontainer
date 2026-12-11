@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """check_provider_pins: enforce the Terraform provider pin policy for platform/infra.
 
-Policy (HCSEC-2026-64, owner decision 2026-12-11): every Terraform provider this
-repository initialises or deploys is pinned to a version published before the
+Policy (HCSEC-2026-64, owner decision 2026-12-11): every Terraform provider under
+``platform/infra`` is pinned to a version published before the
 cutoff recorded in the checksum table, until the owner lifts the pin.
 
 Layout this guard understands:
@@ -33,7 +33,7 @@ times) of every pinned provider version. It reports a violation when:
 
 Usage (from the repository root):
     python3 platform/infra/scripts/check_provider_pins.py [--root PATH] [--table PATH]
-    python3 platform/infra/scripts/check_provider_pins.py --refresh [--root PATH] [--table PATH]
+    python3 platform/infra/scripts/check_provider_pins.py --refresh [--root PATH] [--table PATH] [--timeout-seconds N]
 
 ``--refresh`` is the only online mode: it rebuilds the table from the versions the
 lock files record, fetching publish times from the Terraform registry and
@@ -72,6 +72,8 @@ LOCK_VERSION = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
 LOCK_HASH = re.compile(r'"((?:h1|zh):[^"]+)"')
 ENTRY_START = re.compile(r"([A-Za-z_][\w-]*)\s*=\s*([{\"])")
 ATTRIBUTE = re.compile(r'(source|version)\s*=\s*"([^"]*)"')
+ADDRESS_FORMAT = re.compile(r"[a-z0-9-]+/[a-z0-9-]+")
+VERSION_FORMAT = re.compile(r"\d+\.\d+\.\d+")
 UNIT_SOURCE = re.compile(r"terraform\s*\{[^}]*?\bsource\s*=", re.DOTALL)
 
 Fetcher = Callable[[str], bytes]
@@ -205,7 +207,11 @@ def _walk(root: Path) -> Iterator[Path]:
     while stack:
         current = stack.pop()
         yield current
-        stack.extend(child for child in sorted(current.iterdir()) if child.is_dir() and child.name not in SKIP_DIRS)
+        stack.extend(
+            child
+            for child in sorted(current.iterdir())
+            if child.is_dir() and not child.is_symlink() and child.name not in SKIP_DIRS
+        )
 
 
 def _is_terragrunt_unit(directory: Path) -> bool:
@@ -253,11 +259,13 @@ def _check_module(directory: Path, label: str, root_pins: dict[str, str]) -> lis
 
 
 def _nearest_root_hcl(unit: Path, root: Path) -> Path | None:
+    """The closest ``root.hcl`` at or above ``unit``, searching no higher than ``root / platform/infra``."""
+    stop = root / INFRA_DIR
     for parent in [unit, *unit.parents]:
         candidate = parent / "root.hcl"
         if candidate.is_file():
             return candidate
-        if parent == root:
+        if parent == stop:
             break
     return None
 
@@ -312,6 +320,8 @@ def _check_platform_coverage(where: str, zh: set[str], sums: dict[str, str]) -> 
 def check(root: Path, table_path: Path) -> list[str]:
     """Return every policy violation under ``root``; an empty list means the policy holds."""
     cutoff, table = load_table(table_path)
+    if not (root / INFRA_DIR).is_dir():
+        raise TableError(f"{root / INFRA_DIR} does not exist; run from the repository root or pass --root")
     violations: list[str] = []
     pins_by_root: dict[Path, dict[str, str]] = {}
     for directory in _walk(root / INFRA_DIR):
@@ -375,6 +385,39 @@ def sha256sums_url(address: str, version: str) -> str:
     return f"https://github.com/{namespace}/terraform-provider-{name}/releases/download/v{version}/{sums}"
 
 
+def _published_at(address: str, version: str, fetcher: Fetcher) -> str:
+    """Registry publish time of ``address`` ``version``; a missing version or unreadable reply is an error."""
+    url = f"https://registry.terraform.io/v2/providers/{address}?include=provider-versions"
+    try:
+        registry = json.loads(fetcher(url))
+        published = {
+            item["attributes"]["version"]: item["attributes"]["published-at"]
+            for item in registry.get("included", [])
+            if item["type"] == "provider-versions"
+        }
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise TableError(f"registry reply from {url} is not a provider-versions document: {exc!r}") from exc
+    if version not in published:
+        raise TableError(f"registry does not list {address} {version} ({url}); check the lock file")
+    return str(published[version])
+
+
+def _official_sums(url: str, fetcher: Fetcher) -> dict[str, str]:
+    """Parse an official ``SHA256SUMS`` file into ``{filename: digest}``."""
+    try:
+        text = fetcher(url).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise TableError(f"{url} is not UTF-8 text: {exc}") from exc
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        digest, _, filename = line.partition("  ")
+        if filename:
+            sums[filename.strip()] = digest.strip()
+    if not sums:
+        raise TableError(f"{url} lists no files")
+    return dict(sorted(sums.items()))
+
+
 def refresh_table(root: Path, table_path: Path, fetcher: Fetcher = fetch) -> None:
     """Rebuild the table for every provider version the lock files record (online)."""
     cutoff, _ = load_table(table_path)
@@ -386,30 +429,27 @@ def refresh_table(root: Path, table_path: Path, fetcher: Fetcher = fetch) -> Non
                 (address, version)
                 for address, (version, _) in parse_lock(lock_path.read_text(encoding="utf-8")).items()
             )
+    if not wanted:
+        raise TableError(f"no {LOCK_NAME} files found under {root}; nothing to refresh the table from")
     providers: dict[str, dict[str, dict[str, object]]] = {}
     for address, version in sorted(wanted):
-        namespace, name = address.split("/")
-        registry = json.loads(
-            fetcher(f"https://registry.terraform.io/v2/providers/{namespace}/{name}?include=provider-versions")
-        )
-        published = {
-            item["attributes"]["version"]: item["attributes"]["published-at"]
-            for item in registry.get("included", [])
-            if item["type"] == "provider-versions"
-        }
+        if ADDRESS_FORMAT.fullmatch(address) is None or VERSION_FORMAT.fullmatch(version) is None:
+            raise TableError(f"lock entry {address!r} {version!r} is not a registry address and X.Y.Z version")
         url = sha256sums_url(address, version)
-        sums: dict[str, str] = {}
-        for line in fetcher(url).decode("utf-8").splitlines():
-            digest, _, filename = line.partition("  ")
-            if filename:
-                sums[filename.strip()] = digest.strip()
         providers.setdefault(address, {})[version] = {
-            "published_at": published[version],
+            "published_at": _published_at(address, version, fetcher),
             "sha256sums_url": url,
-            "sha256sums": dict(sorted(sums.items())),
+            "sha256sums": _official_sums(url, fetcher),
         }
     table = {"cutoff": cutoff.isoformat().replace("+00:00", "Z"), "providers": providers}
     table_path.write_text(json.dumps(table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"{value} is not a positive number of seconds")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -422,7 +462,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh", action="store_true", help="rebuild the checksum table from the lock files (online)"
     )
     parser.add_argument(
-        "--timeout-seconds", type=int, default=DEFAULT_FETCH_TIMEOUT_SECONDS, help="per-request timeout for --refresh"
+        "--timeout-seconds",
+        type=_positive_int,
+        default=DEFAULT_FETCH_TIMEOUT_SECONDS,
+        help="per-request timeout for --refresh",
     )
     return parser
 
@@ -435,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
             refresh_table(args.root, table_path, functools.partial(fetch, timeout_seconds=args.timeout_seconds))
             return 0
         violations = check(args.root, table_path)
-    except TableError as exc:
+    except (TableError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     for violation in violations:
