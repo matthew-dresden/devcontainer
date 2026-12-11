@@ -54,15 +54,31 @@ platform/
         main.tf                           # OIDC provider, IAM role, push policy
         variables.tf                      # Module inputs
         outputs.tf                        # Module outputs (role_arn)
+    provider-checksums.json               # Official provider checksums for the offline pin guard
+    scripts/
+      check_provider_pins.py              # Provider pin guard (offline; --refresh rebuilds the table)
     terragrunt/
-      root.hcl                            # Remote state (S3) and provider config
+      root.hcl                            # Remote state (S3), provider config and exact provider pins
       terragrunt.hcl                      # Sentinel file (stops parent search)
       us-east-1/
         ecr-public-repository/
           terragrunt.hcl                  # ECR Public repository
+          .terraform.lock.hcl             # Provider lock (hashes for four platforms)
         github-actions-ecr-push/
           terragrunt.hcl                  # OIDC + IAM role for GitHub Actions
+          .terraform.lock.hcl             # Provider lock (hashes for four platforms)
 ```
+
+## Terraform Provider Pin
+
+Providers are pinned to versions published before 2026-12-05 until the owner lifts the pin (decision of 2026-12-11 after HashiCorp advisory HCSEC-2026-64).
+
+- `terragrunt/root.hcl` generates `provider.tf` for every unit and declares each provider with an exact `version = "= X.Y.Z"` (currently `hashicorp/aws` `= 6.75.0`, published 2026-12-03).
+- Each Terragrunt unit (`terragrunt/us-east-1/*`) commits a `.terraform.lock.hcl` with `h1:` and `zh:` hashes for linux_amd64, linux_arm64, darwin_arm64 and darwin_amd64. Terragrunt copies it into its working directory on `init`.
+- Modules under `terraform-modules/` keep a range whose upper bound is the root pin (`>= 5.0, <= 6.75.0`), so the modules do not admit a newer provider than the root pins.
+- `provider-checksums.json` records the registry publish time and the official `SHA256SUMS` entries of every pinned version. The guard `scripts/check_provider_pins.py` checks the tree offline against it and runs in the CLI unit tests (`make unit-test` in `caylent-devcontainer-cli`, test `tests/unit/test_platform_infra_provider_pins.py`).
+- To change a pin: edit the version in `root.hcl` and the upper bound in the modules, regenerate the lock files without cloud credentials and without running a provider (`terraform providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64 -platform=darwin_amd64` in a scratch copy of the generated unit directory, then copy `.terraform.lock.hcl` back), then run `python3 platform/infra/scripts/check_provider_pins.py --refresh` (online) from the repository root to rebuild the table and `python3 platform/infra/scripts/check_provider_pins.py` (offline) to check it.
+- To lift the pin, the owner changes the `cutoff` in `provider-checksums.json` (or retires the guard and its test), then moves the pins and locks to the wanted versions as above.
 
 ## Prerequisites
 

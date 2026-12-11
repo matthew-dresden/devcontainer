@@ -25,6 +25,15 @@ generate "provider" {
   path      = "provider.tf"
   if_exists = "overwrite"
   contents  = <<EOF
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "= 6.75.0"
+    }
+  }
+}
+
 provider "aws" {
   region = "us-east-1"
 }
