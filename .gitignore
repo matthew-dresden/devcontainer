@@ -56,7 +56,6 @@ Thumbs.db
 # Terraform / Terragrunt
 .terragrunt-cache/
 .terraform/
-.terraform.lock.hcl
 *.tfplan
 tfplan
 crash.log
